@@ -1,25 +1,29 @@
 /**
  * BS_DailyBoostTicketScheduler
  *
- * Runs daily. For every Boost Patient Claim with at least one open bill
- * (One1_Incomplete_bills_without_Processing__c = 1) that is due or overdue:
- *   1. Re-uses the claim's active "Status Inquiry" ticket (any owner) or creates one.
- *   2. Links all of the claim's open bills due within the next 7 days to that ticket,
- *      including bills that reopened while linked to a closed ticket.
+ * Runs daily.
+ *   1. Re-uses the claim's active "Status Inquiry" ticket (any owner, oldest wins) or,
+ *      when none exists, creates one-but only if the claim has at least one open bill
+ *      that is due today or overdue.
+ *   2. Links all of the claim's open, unassociated bills due within the next 7 days to
+ *      that ticket (including bills that reopened while linked to a closed ticket).
+ *      Claims that already have an active Status Inquiry receive these bills even when
+ *      none of them is due yet. Existing ticket follow-up dates are never changed.
  *   3. Posts one consolidated Chatter summary on each EXISTING ticket that received bills.
- * Finally, closes Status Inquiry tickets that have no open bills and no open Tasks.
- * (open "Boost Ticket SLA" Tasks are ignored).
+ * Finally, closes Status Inquiry tickets that have no open bills and no open Tasks
+ * (open 'Boost Ticket SLA' Tasks are ignored).
  */
 global class BS_DailyBoostTicketScheduler implements Schedulable {
 
     @TestVisible private static final String  TICKET_NAME = 'Status Inquiry';
     @TestVisible private static final String  STATUS_OPEN = 'Open';
     @TestVisible private static final String  STATUS_CLOSED = 'Closed';
+    @TestVisible private static final String  SLA_TASK_SUBJECT = 'Boost Ticket SLA';
     @TestVisible private static final Integer GROUPING_WINDOW_DAYS = 7;
     @TestVisible private static final Integer MAX_BILLS_PER_POST = 50;
-    @TestVisible private static final Integer MAX_TICKETS_TO_CLOSE = 2000;
-    @TestVisible private static final String SLA_TASK_SUBJECT = 'Boost Ticket SLA';
+    @TestVisible private static Integer maxTicketsToClose = 2000;
     @TestVisible private static String queueNameOverride;
+    private static final Integer MAX_CLOSE_CANDIDATES = 20000;
     private static final String LOG_NAME = 'BS_DailyBoostTicketScheduler';
 
     public class SchedulerException extends Exception {}
@@ -41,9 +45,9 @@ global class BS_DailyBoostTicketScheduler implements Schedulable {
 
     private static Set<Id> assignBillsToTickets(List<Error_Log__c> logs) {
 
-        // eligible bills, grouped by claim
+        // eligible bills (due within the grouping window), grouped by claim
         Map<Id, List<Boost__c>> claimToBills = new Map<Id, List<Boost__c>>();
-        Set<Id> qualifyingClaimIds = new Set<Id>();
+        Set<Id> dueClaimIds = new Set<Id>(); // claims with a bill due today or overdue
         for (Boost__c bill : [
                 SELECT Id, Boost_Patient_Claim__c, Claim_Number__c, DOS_Start__c, DOS_End__c,
                        Follow_up_Date__c, Days_from_Follow_Up_Date__c
@@ -59,12 +63,12 @@ global class BS_DailyBoostTicketScheduler implements Schedulable {
             }
             claimToBills.get(claimId).add(bill);
 
-            // A claim qualifies when at least one bill is due today or overdue
+            // A new ticket is only created when at least one bill is due today or overdue
             if (bill.Days_from_Follow_Up_Date__c <= 0) {
-                qualifyingClaimIds.add(claimId);
+                dueClaimIds.add(claimId);
             }
         }
-        if (qualifyingClaimIds.isEmpty()) {
+        if (claimToBills.isEmpty()) {
             return new Set<Id>();
         }
 
@@ -75,7 +79,7 @@ global class BS_DailyBoostTicketScheduler implements Schedulable {
                 FROM Boost_Claim_Case__c
                 WHERE Name = :TICKET_NAME
                   AND Status__c != :STATUS_CLOSED
-                  AND Boost_Patient_Claim__c IN :qualifyingClaimIds
+                  AND Boost_Patient_Claim__c IN :claimToBills.keySet()
                 ORDER BY CreatedDate ASC]) {
             if (!claimToTicketId.containsKey(ticket.Boost_Patient_Claim__c)) {
                 claimToTicketId.put(ticket.Boost_Patient_Claim__c, ticket.Id);
@@ -83,17 +87,14 @@ global class BS_DailyBoostTicketScheduler implements Schedulable {
         }
         Set<Id> existingTicketIds = new Set<Id>(claimToTicketId.values());
 
-        // create tickets for qualifying claims that have none (adds them to claimToTicketId)
-        createTickets(qualifyingClaimIds, claimToTicketId, logs);
+        // create tickets only for due/overdue claims that have none (adds them to claimToTicketId)
+        createTickets(dueClaimIds, claimToTicketId, logs);
 
-        // link ALL eligible bills (due within 7 days) of each qualifying claim
+        // link ALL eligible bills (due within 7 days) of every claim that now has an active ticket
         List<Boost__c> billsToLink = new List<Boost__c>();
         List<Boost__c> sourceBills = new List<Boost__c>();
-        for (Id claimId : qualifyingClaimIds) {
+        for (Id claimId : claimToTicketId.keySet()) {
             Id ticketId = claimToTicketId.get(claimId);
-            if (ticketId == null) {
-                continue; // ticket creation failed (logged) - retried on the next run
-            }
             for (Boost__c bill : claimToBills.get(claimId)) {
                 billsToLink.add(new Boost__c(Id = bill.Id, Boost_Claim_Case__c = ticketId));
                 sourceBills.add(bill);
@@ -223,42 +224,55 @@ global class BS_DailyBoostTicketScheduler implements Schedulable {
 
     // ---------------------------------------------------------------------
     // close Status Inquiry tickets with no open bills and no open Tasks
+    // (open 'Boost Ticket SLA' Tasks are ignored)
     // ---------------------------------------------------------------------
     private static void closeCompletedTickets(Set<Id> touchedTicketIds, List<Error_Log__c> logs) {
-        Map<Id, Boost_Claim_Case__c> ticketsToClose = new Map<Id, Boost_Claim_Case__c>([
-            SELECT Id, Status__c
-            FROM Boost_Claim_Case__c
-            WHERE Name = :TICKET_NAME
-              AND Status__c != :STATUS_CLOSED
-              AND Open_Bills_Related_to_Ticket__c = 0
-              AND Id NOT IN :touchedTicketIds
-            ORDER BY CreatedDate ASC
-            LIMIT :MAX_TICKETS_TO_CLOSE
-        ]);
-        if (ticketsToClose.isEmpty()) {
-            return;
-        }
+    List<Boost_Claim_Case__c> candidateTickets = [
+        SELECT Id, Status__c
+        FROM Boost_Claim_Case__c
+        WHERE Name = :TICKET_NAME
+          AND Status__c != :STATUS_CLOSED
+          AND Open_Bills_Related_to_Ticket__c = 0
+          AND Id NOT IN :touchedTicketIds
+        ORDER BY CreatedDate ASC
+        LIMIT :MAX_CLOSE_CANDIDATES
+    ];
+    if (candidateTickets.isEmpty()) {
+        return;
+    }
 
-        
-        // Outstanding manual work = any open Task on the ticket, except SLA follow-up tracking tasks
-        for (Task openTask : [SELECT WhatId FROM Task WHERE WhatId IN :ticketsToClose.keySet() AND IsClosed = false AND Subject != :SLA_TASK_SUBJECT]) {
-            ticketsToClose.remove(openTask.WhatId);
-        }
-        if (ticketsToClose.isEmpty()) {
-            return;
-        }
+    // tickets with outstanding manual work (open Tasks except 'Boost Ticket SLA')
+    Set<Id> ticketsWithOpenTasks = new Set<Id>();
+    for (Task openTask : [
+            SELECT WhatId
+            FROM Task
+            WHERE WhatId IN :new Map<Id, Boost_Claim_Case__c>(candidateTickets).keySet()
+              AND IsClosed = false
+              AND Subject != :SLA_TASK_SUBJECT]) {
+        ticketsWithOpenTasks.add(openTask.WhatId);
+    }
 
-        List<Boost_Claim_Case__c> toUpdate = ticketsToClose.values();
-        for (Boost_Claim_Case__c ticket : toUpdate) {
+    List<Boost_Claim_Case__c> ticketsToClose = new List<Boost_Claim_Case__c>();
+    for (Boost_Claim_Case__c ticket : candidateTickets) {
+        if (ticketsToClose.size() >= maxTicketsToClose) {
+            break;
+        }
+        if (!ticketsWithOpenTasks.contains(ticket.Id)) {
             ticket.Status__c = STATUS_CLOSED;
-        }
-        List<Database.SaveResult> results = Database.update(toUpdate, false);
-        for (Integer i = 0; i < results.size(); i++) {
-            if (!results[i].isSuccess()) {
-                logs.add(buildLog('Close ticket ' + toUpdate[i].Id, results[i].getErrors()));
-            }
+            ticketsToClose.add(ticket);
         }
     }
+    if (ticketsToClose.isEmpty()) {
+        return;
+    }
+
+    List<Database.SaveResult> results = Database.update(ticketsToClose, false);
+    for (Integer i = 0; i < results.size(); i++) {
+        if (!results[i].isSuccess()) {
+            logs.add(buildLog('Close ticket ' + ticketsToClose[i].Id, results[i].getErrors()));
+        }
+    }
+}
 
     // ---------------------------------------------------------------------
     // Error logging (Error_Log__c)
