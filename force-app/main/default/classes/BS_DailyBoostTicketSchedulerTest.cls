@@ -215,7 +215,7 @@ private class BS_DailyBoostTicketSchedulerTest {
         Map<Id, Boost_Claim_Case__c> result = new Map<Id, Boost_Claim_Case__c>(
             [SELECT Id, Status__c FROM Boost_Claim_Case__c WHERE Id IN :tickets]);
         System.assertEquals('Closed', result.get(empty.Id).Status__c);
-        System.assertEquals('Open', result.get(withTask.Id).Status__c, 'Open Task = outstanding manual work');
+        System.assertEquals('Open', result.get(withTask.Id).Status__c, 'Open non-SLA Task = outstanding manual work');
         System.assertEquals('Open', result.get(otherType.Id).Status__c, 'Only Status Inquiry tickets are auto-closed');
     }
 
@@ -252,22 +252,22 @@ private class BS_DailyBoostTicketSchedulerTest {
 
         System.assert(body.contains(dosStart.format() + ' - ' + dosEnd.format()), body);
     }
-    
+
     @isTest
     static void openSlaTaskDoesNotBlockClosure() {
         Id claim = claimId();
         Boost_Claim_Case__c ticket = newTicket(claim, 'Status Inquiry', 'Open', null);
         ticket.Open_Bills_Related_to_Ticket__c = 0;
-    insert ticket;
-    insert new Task(WhatId = ticket.Id,
-                    Subject = BS_DailyBoostTicketScheduler.SLA_TASK_SUBJECT,
-                    Status = 'Not Started');
+        insert ticket;
+        insert new Task(WhatId = ticket.Id,
+                        Subject = BS_DailyBoostTicketScheduler.SLA_TASK_SUBJECT,
+                        Status = 'Not Started');
 
-    runJob();
+        runJob();
 
-    System.assertEquals('Closed', [SELECT Status__c FROM Boost_Claim_Case__c WHERE Id = :ticket.Id].Status__c,
-        'Open Boost Ticket SLA task should not prevent closure');
-}
+        System.assertEquals('Closed', [SELECT Status__c FROM Boost_Claim_Case__c WHERE Id = :ticket.Id].Status__c,
+            'Open Boost Ticket SLA task should not prevent closure');
+    }
 
     @isTest
     static void otherOpenTaskBlocksClosureEvenWithSlaTask() {
@@ -277,13 +277,13 @@ private class BS_DailyBoostTicketSchedulerTest {
         insert ticket;
         insert new List<Task>{
             new Task(WhatId = ticket.Id, Subject = BS_DailyBoostTicketScheduler.SLA_TASK_SUBJECT, Status = 'Not Started'),
-                new Task(WhatId = ticket.Id, Subject = 'Call payor', Status = 'Not Started')
-                };
+            new Task(WhatId = ticket.Id, Subject = 'Call payor', Status = 'Not Started')
+        };
 
-    runJob();
+        runJob();
 
-    System.assertEquals('Open', [SELECT Status__c FROM Boost_Claim_Case__c WHERE Id = :ticket.Id].Status__c,
-        'Any non-SLA open task should still block closure');
+        System.assertEquals('Open', [SELECT Status__c FROM Boost_Claim_Case__c WHERE Id = :ticket.Id].Status__c,
+            'Any non-SLA open task should still block closure');
     }
 
     @isTest
@@ -297,6 +297,106 @@ private class BS_DailyBoostTicketSchedulerTest {
         runJob();
 
         System.assertEquals('Open', [SELECT Status__c FROM Boost_Claim_Case__c WHERE Id = :withTask.Id].Status__c);
+    }
+    
+    @isTest
+    static void closureLimitAppliesOnlyToTicketsThatQualify() {
+        Id claim = claimId();
+        Boost_Claim_Case__c blocked1 = newTicket(claim, 'Status Inquiry', 'Open', null);
+        Boost_Claim_Case__c blocked2 = newTicket(claim, 'Status Inquiry', 'Open', null);
+        Boost_Claim_Case__c eligible = newTicket(claim, 'Status Inquiry', 'Open', null);
+        List<Boost_Claim_Case__c> tickets = new List<Boost_Claim_Case__c>{ blocked1, blocked2, eligible };
+            for (Boost_Claim_Case__c t : tickets) {
+                t.Open_Bills_Related_to_Ticket__c = 0;
+            }
+        insert tickets;
+        Test.setCreatedDate(blocked1.Id, Datetime.now().addDays(-20));
+        Test.setCreatedDate(blocked2.Id, Datetime.now().addDays(-19));
+        insert new List<Task>{
+            new Task(WhatId = blocked1.Id, Subject = 'Call payor', Status = 'Not Started'),
+                new Task(WhatId = blocked2.Id, Subject = 'Call payor', Status = 'Not Started')
+                };
+                    BS_DailyBoostTicketScheduler.maxTicketsToClose = 1;
+     runJob();
+        Map<Id, Boost_Claim_Case__c> result = new Map<Id, Boost_Claim_Case__c>(
+            [SELECT Id, Status__c FROM Boost_Claim_Case__c WHERE Id IN :tickets]);
+        System.assertEquals('Closed', result.get(eligible.Id).Status__c,
+                            'Eligible ticket must not be starved by blocked tickets');
+        System.assertEquals('Open', result.get(blocked1.Id).Status__c);
+        System.assertEquals('Open', result.get(blocked2.Id).Status__c);
+    }
+    
+    @isTest
+    static void closureLimitCapsNumberOfTicketsClosed() {
+        Id claim = claimId();
+        List<Boost_Claim_Case__c> tickets = new List<Boost_Claim_Case__c>();
+        for (Integer i = 0; i < 3; i++) {
+            Boost_Claim_Case__c t = newTicket(claim, 'Status Inquiry', 'Open', null);
+            t.Open_Bills_Related_to_Ticket__c = 0;
+            tickets.add(t);
+        }
+    insert tickets;
+    BS_DailyBoostTicketScheduler.maxTicketsToClose = 2;
+
+    runJob();
+
+    System.assertEquals(2, [SELECT COUNT() FROM Boost_Claim_Case__c WHERE Id IN :tickets AND Status__c = 'Closed'],
+        'Only the limit number of eligible tickets should be closed in one run');
+    System.assertEquals(1, [SELECT COUNT() FROM Boost_Claim_Case__c WHERE Id IN :tickets AND Status__c = 'Open'],
+        'Remaining eligible ticket waits for the next run');
+    }
+
+    @isTest
+    static void existingTicketReceivesBillsDueWithin7DaysWithoutDueBill() {
+        Id claim = claimId();
+        Boost_Claim_Case__c existing = newTicket(claim, 'Status Inquiry', 'Open', null);
+        insert existing;
+        Date originalFollowUp = existing.Follow_up_date__c;
+        Boost__c dueSoon  = newBill(claim, 3);
+        Boost__c dueLater = newBill(claim, 10);
+        insertBills(new List<Boost__c>{ dueSoon, dueLater });
+
+        runJob();
+
+        System.assertEquals(existing.Id, linkedTicket(dueSoon.Id), 'Bill due within 7 days joins the active ticket');
+        System.assertEquals(null, linkedTicket(dueLater.Id), 'Bill due after 7 days is not linked');
+        System.assertEquals(1, summaryPostCount(existing.Id), 'One consolidated Chatter post expected');
+        System.assertEquals(originalFollowUp,
+            [SELECT Follow_up_date__c FROM Boost_Claim_Case__c WHERE Id = :existing.Id].Follow_up_date__c,
+            'Existing ticket follow-up date must not change');
+        System.assertEquals(1, statusInquiryTickets(claim).size(), 'No new ticket should be created');
+    }
+
+    @isTest
+    static void repeatedRunsDoNotCreateDuplicateTickets() {
+        Id claim = claimId();
+        insertBills(new List<Boost__c>{ newBill(claim, -1), newBill(claim, 4) });
+
+        Test.startTest();
+        BS_DailyBoostTicketScheduler.run();
+        BS_DailyBoostTicketScheduler.run();
+        BS_DailyBoostTicketScheduler.run();
+        Test.stopTest();
+
+        List<Boost_Claim_Case__c> tickets = statusInquiryTickets(claim);
+        System.assertEquals(1, tickets.size(), 'Repeated runs must not create duplicate tickets');
+        System.assertEquals(0, summaryPostCount(tickets[0].Id), 'No summary post on a ticket created by the job');
+    }
+
+    @isTest
+    static void repeatedRunsDoNotDuplicateChatterPosts() {
+        Id claim = claimId();
+        Boost_Claim_Case__c existing = newTicket(claim, 'Status Inquiry', 'Open', null);
+        insert existing;
+        insertBill(newBill(claim, 2));
+
+        Test.startTest();
+        BS_DailyBoostTicketScheduler.run();
+        BS_DailyBoostTicketScheduler.run();
+        Test.stopTest();
+
+        System.assertEquals(1, summaryPostCount(existing.Id), 'Second run finds no new bills, so no second post');
+        System.assertEquals(1, statusInquiryTickets(claim).size());
     }
 
     @isTest
